@@ -141,10 +141,9 @@ export function createRemoteProvider(options: RemoteProviderOptions): StoragePro
         throw new Error(`API error: ${data.error ?? res.statusText}`)
       }
       const contentDisposition = res.headers.get('Content-Disposition') ?? ''
-      const filenameMatch = contentDisposition.match(/filename="([^"]+)"/)
       return {
         data: await res.arrayBuffer(),
-        filename: filenameMatch?.[1] ?? 'download',
+        filename: dispositionFilename(contentDisposition) ?? 'download',
         contentType: res.headers.get('Content-Type') ?? 'application/octet-stream',
       }
     },
@@ -163,4 +162,17 @@ export function createRemoteProvider(options: RemoteProviderOptions): StoragePro
       return { code: data.code, from: data.from ?? '', subject: data.subject ?? '' }
     },
   }
+}
+
+/** The filename of a Content-Disposition value: the UTF-8 `filename*` form when present, else `filename="…"`. */
+function dispositionFilename(value: string): string | null {
+  const extended = /filename\*=UTF-8''([^;\s]+)/i.exec(value)
+  if (extended) {
+    try {
+      return decodeURIComponent(extended[1]!)
+    } catch {
+      // not valid percent-encoding: use the plain form
+    }
+  }
+  return /filename="([^"]+)"/.exec(value)?.[1] ?? null
 }
