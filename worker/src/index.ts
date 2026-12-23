@@ -61,7 +61,7 @@ export default {
         }
       }
     } else {
-      response = Response.json({ name: 'mails-worker', version: '1.5.6' })
+      response = Response.json({ name: 'mails-worker', version: '1.5.7' })
     }
 
     // Add CORS headers to all responses
