@@ -52,28 +52,12 @@ export default {
       if ('response' in auth) {
         response = auth.response
       } else {
-        switch (url.pathname) {
-          case '/api/inbox':
-            response = await handleInbox(url, env, auth.mailbox)
-            break
-          case '/api/code':
-            response = await handleGetCode(url, env, auth.mailbox)
-            break
-          case '/api/email':
-            response = await handleGetEmail(url, env, auth.mailbox)
-            break
-          case '/api/send':
-            if (request.method !== 'POST') {
-              response = Response.json({ error: 'Method not allowed' }, { status: 405 })
-            } else {
-              response = await handleSend(request, env, auth.mailbox)
-            }
-            break
-          case '/api/sync':
-            response = await handleSync(url, env, auth.mailbox)
-            break
-          default:
-            response = Response.json({ error: 'Not found' }, { status: 404 })
+        // An uncaught error would answer with the runtime's own error page, without CORS headers.
+        try {
+          response = await handleApi(request, url, env, auth.mailbox)
+        } catch (err) {
+          console.error('[error]', err)
+          response = Response.json({ error: 'Internal server error' }, { status: 500 })
         }
       }
     } else {
@@ -163,6 +147,26 @@ export default {
 
 // --- HTTP Handlers ---
 
+async function handleApi(request: Request, url: URL, env: Env, mailbox: string): Promise<Response> {
+  switch (url.pathname) {
+    case '/api/inbox':
+      return handleInbox(url, env, mailbox)
+    case '/api/code':
+      return handleGetCode(url, env, mailbox)
+    case '/api/email':
+      return handleGetEmail(url, env, mailbox)
+    case '/api/send':
+      if (request.method !== 'POST') {
+        return Response.json({ error: 'Method not allowed' }, { status: 405 })
+      }
+      return handleSend(request, env, mailbox)
+    case '/api/sync':
+      return handleSync(url, env, mailbox)
+    default:
+      return Response.json({ error: 'Not found' }, { status: 404 })
+  }
+}
+
 async function handleGetCode(url: URL, env: Env, authorizedMailbox: string): Promise<Response> {
   const to = url.searchParams.get('to')
   if (!to) return Response.json({ error: 'Missing ?to= parameter' }, { status: 400 })
@@ -170,7 +174,8 @@ async function handleGetCode(url: URL, env: Env, authorizedMailbox: string): Pro
     return Response.json({ error: 'Forbidden' }, { status: 403 })
   }
 
-  const timeoutSec = Math.min(parseInt(url.searchParams.get('timeout') ?? '30'), 55)
+  const requested = parseInt(url.searchParams.get('timeout') ?? '30', 10)
+  const timeoutSec = Math.min(Math.max(Number.isNaN(requested) ? 30 : requested, 0), 55)
   const since = url.searchParams.get('since')
   const deadline = Date.now() + timeoutSec * 1000
 
@@ -349,39 +354,50 @@ async function handleSend(request: Request, env: Env, authorizedMailbox: string)
     return Response.json({ error: 'No email provider configured' }, { status: 503 })
   }
 
-  const body = await request.json() as {
-    from?: string
-    to?: string[]
+  const body = await request.json().catch(() => null) as {
+    from?: unknown
+    to?: unknown
     subject?: string
     text?: string
     html?: string
     reply_to?: string
-    cc?: string[]
-    bcc?: string[]
+    cc?: unknown
+    bcc?: unknown
     attachments?: Array<{ filename: string; content: string; content_type?: string }>
+  } | null
+  if (!body || typeof body !== 'object') {
+    return Response.json({ error: 'Invalid JSON body' }, { status: 400 })
   }
 
-  if (!body.from || !body.to?.length || !body.subject) {
+  // A single address may come as a string; the provider and the saved record both need a list.
+  const to = addressList(body.to)
+  const cc = addressList(body.cc)
+  const bcc = addressList(body.bcc)
+  if (typeof body.from !== 'string' || !body.from || !to?.length || !body.subject) {
     return Response.json({ error: 'Missing required fields: from, to, subject' }, { status: 400 })
+  }
+  if (!cc || !bcc) {
+    return Response.json({ error: 'cc and bcc must be an address or a list of addresses' }, { status: 400 })
   }
   if (!body.text && !body.html) {
     return Response.json({ error: 'Either text or html is required' }, { status: 400 })
   }
 
-  const senderMailbox = normalizeMailbox(body.from)
+  const from = body.from
+  const senderMailbox = senderAddress(from)
   if (senderMailbox !== authorizedMailbox) {
     return Response.json({ error: 'Forbidden' }, { status: 403 })
   }
 
   const sendReq: SendRequest = {
-    from: body.from,
-    to: body.to,
+    from,
+    to,
     subject: body.subject,
     text: body.text,
     html: body.html,
     reply_to: body.reply_to,
-    cc: body.cc,
-    bcc: body.bcc,
+    ...(cc.length ? { cc } : {}),
+    ...(bcc.length ? { bcc } : {}),
     attachments: body.attachments,
   }
 
@@ -398,24 +414,31 @@ async function handleSend(request: Request, env: Env, authorizedMailbox: string)
     throw err
   }
 
+  // The email has left. An error while recording it must not read as a failed send, or the caller sends it again.
   const now = new Date().toISOString()
-  await env.DB.prepare(`
-    INSERT INTO emails (
-      id, mailbox, from_address, from_name, to_address, subject,
-      body_text, body_html, code, headers, metadata, message_id,
-      has_attachments, attachment_count, attachment_names, attachment_search_text,
-      raw_storage_key, direction, status, provider, received_at, created_at
-    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, NULL, '{}', '{}', NULL, ?, ?, '', '', NULL, 'outbound', 'sent', ?, ?, ?)
-  `).bind(
-    result.id, authorizedMailbox, senderMailbox, parseFromName(body.from),
-    body.to.join(', '), body.subject,
-    (body.text ?? '').slice(0, 50000), (body.html ?? '').slice(0, 100000),
-    body.attachments?.length ? 1 : 0,
-    body.attachments?.length ?? 0,
-    result.provider, now, now,
-  ).run()
+  let warning: string | undefined
+  try {
+    await env.DB.prepare(`
+      INSERT INTO emails (
+        id, mailbox, from_address, from_name, to_address, subject,
+        body_text, body_html, code, headers, metadata, message_id,
+        has_attachments, attachment_count, attachment_names, attachment_search_text,
+        raw_storage_key, direction, status, provider, received_at, created_at
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, NULL, '{}', '{}', NULL, ?, ?, '', '', NULL, 'outbound', 'sent', ?, ?, ?)
+    `).bind(
+      result.id, authorizedMailbox, senderMailbox, parseFromName(from),
+      to.join(', '), body.subject,
+      (body.text ?? '').slice(0, 50000), (body.html ?? '').slice(0, 100000),
+      body.attachments?.length ? 1 : 0,
+      body.attachments?.length ?? 0,
+      result.provider, now, now,
+    ).run()
+  } catch (err) {
+    console.error('[send] email sent but not recorded:', err)
+    warning = `email sent but not recorded: ${err instanceof Error ? err.message : String(err)}`
+  }
 
-  return Response.json({ id: result.id, from: body.from, provider: result.provider })
+  return Response.json({ id: result.id, from, provider: result.provider, ...(warning ? { warning } : {}) })
 }
 
 async function handleSync(url: URL, env: Env, authorizedMailbox: string): Promise<Response> {
@@ -426,8 +449,8 @@ async function handleSync(url: URL, env: Env, authorizedMailbox: string): Promis
   }
 
   const since = url.searchParams.get('since') || '1970-01-01T00:00:00Z'
-  const limit = Math.min(parseInt(url.searchParams.get('limit') ?? '100'), 500)
-  const offset = parseInt(url.searchParams.get('offset') ?? '0')
+  const limit = Math.min(Math.max(parseInt(url.searchParams.get('limit') ?? '100', 10) || 100, 1), 500)
+  const offset = Math.max(parseInt(url.searchParams.get('offset') ?? '0', 10) || 0, 0)
 
   // Count total matching emails
   const countRow = await env.DB.prepare(
@@ -542,6 +565,33 @@ function normalizeMailbox(value: string): string {
   const match = value.match(/<([^>]+)>/)
   const mailbox = (match?.[1] ?? value).trim().toLowerCase()
   return mailbox
+}
+
+/**
+ * The address a From value sends as: `a@b.c`, `Name <a@b.c>` or `"Name" <a@b.c>`. Null for anything else, such
+ * as a display name that holds an address of its own: the provider would send as an address this check never saw.
+ */
+function senderAddress(from: string): string | null {
+  const named = /^([^<>]*)<([^<>]+)>$/.exec(from.trim())
+  if (named) {
+    const name = named[1]!.trim()
+    if (!/^"[^"]*"$/.test(name) && /[",;:@]/.test(name)) return null
+  }
+  const address = (named ? named[2]! : from).trim().toLowerCase()
+  return /^[^\s<>@,;:"]+@[^\s<>@,;:"]+$/.test(address) ? address : null
+}
+
+/** A list of addresses from a string or an array of strings; empty when absent, null when anything else. */
+function addressList(value: unknown): string[] | null {
+  if (value === undefined || value === null) return []
+  const list = typeof value === 'string' ? [value] : Array.isArray(value) ? value : null
+  if (!list) return null
+  const out: string[] = []
+  for (const item of list) {
+    if (typeof item !== 'string' || !item.trim()) return null
+    out.push(item.trim())
+  }
+  return out
 }
 
 function escapeLike(value: string): string {

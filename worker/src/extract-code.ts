@@ -75,17 +75,20 @@ function decodeHtmlEntities(text: string): string {
     if (lower === 'apos') return '\''
 
     if (lower.startsWith('#x')) {
-      const value = Number.parseInt(lower.slice(2), 16)
-      return Number.isFinite(value) ? String.fromCodePoint(value) : entity
+      return codePoint(Number.parseInt(lower.slice(2), 16)) ?? entity
     }
 
     if (lower.startsWith('#')) {
-      const value = Number.parseInt(lower.slice(1), 10)
-      return Number.isFinite(value) ? String.fromCodePoint(value) : entity
+      return codePoint(Number.parseInt(lower.slice(1), 10)) ?? entity
     }
 
     return entity
   })
+}
+
+/** The character for a numeric entity; null when the number is no code point (`&#99999999;` would throw). */
+function codePoint(value: number): string | null {
+  return Number.isInteger(value) && value >= 0 && value <= 0x10ffff ? String.fromCodePoint(value) : null
 }
 
 function normalizeText(text: string): string {
