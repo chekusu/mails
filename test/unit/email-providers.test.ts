@@ -56,7 +56,7 @@ describe('CloudflareProvider.send', () => {
     expect(msg.cc).toEqual(['c@d.com'])
     expect(msg.bcc).toEqual(['e@f.com'])
     expect(msg.attachments).toEqual([{
-      content: 'AAA',
+      content: new Uint8Array([0, 0]),        // base64 'AAA' decoded to bytes
       filename: 'note.pdf',
       type: 'application/pdf',               // `type`, not `content_type`
       disposition: 'attachment',
@@ -72,10 +72,22 @@ describe('CloudflareProvider.send', () => {
     expect(msg.to).toEqual(['a@b.com', 'c@d.com'])
   })
 
+  test('decodes base64 attachment content to raw bytes for the binding', async () => {
+    const sendMock = mock(() => Promise.resolve({ messageId: 'x' }))
+    const cf = new CloudflareProvider({ send: sendMock })
+    const original = new Uint8Array([0x50, 0x4b, 0x03, 0x04, 0x00, 0xff, 0x80, 0x0a])
+    await cf.send(baseReq({
+      attachments: [{ filename: 'book.epub', content: Buffer.from(original).toString('base64') }],
+    }))
+    const [msg] = (sendMock as any).mock.calls[0]
+    expect(msg.attachments[0].content).toBeInstanceOf(Uint8Array)
+    expect(Array.from(msg.attachments[0].content)).toEqual(Array.from(original))
+  })
+
   test('defaults attachment type to application/octet-stream when unset', async () => {
     const sendMock = mock(() => Promise.resolve({ messageId: 'x' }))
     const cf = new CloudflareProvider({ send: sendMock })
-    await cf.send(baseReq({ attachments: [{ filename: 'bin', content: 'x' }] }))
+    await cf.send(baseReq({ attachments: [{ filename: 'bin', content: 'eA==' }] }))
     const [msg] = (sendMock as any).mock.calls[0]
     expect(msg.attachments[0].type).toBe('application/octet-stream')
   })
