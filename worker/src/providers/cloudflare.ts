@@ -12,7 +12,7 @@ import type { EmailProvider, SendRequest, SendResult } from './types'
  * the provider advertises every feature.
  */
 export interface CloudflareEmailAttachment {
-  content: string | ArrayBuffer
+  content: string | ArrayBuffer | ArrayBufferView
   filename: string
   type: string
   disposition: 'attachment' | 'inline'
@@ -58,7 +58,11 @@ export class CloudflareProvider implements EmailProvider {
     if (req.bcc?.length) msg.bcc = req.bcc
     if (req.attachments?.length) {
       msg.attachments = req.attachments.map(a => ({
-        content: a.content,
+        // SendRequest attachment content is base64 (the CLI and SDK encode it,
+        // and Resend's REST API expects it). The Workers binding, however,
+        // treats a string as the file's raw bytes and does not decode it, so
+        // receivers got the base64 text instead of the file. Hand it bytes.
+        content: base64ToBytes(a.content),
         filename: a.filename,
         type: a.content_type ?? 'application/octet-stream',
         disposition: 'attachment' as const,
@@ -69,4 +73,11 @@ export class CloudflareProvider implements EmailProvider {
     const id = (result && typeof result === 'object' && (result.messageId ?? result.id)) || crypto.randomUUID()
     return { id, provider: 'cloudflare' }
   }
+}
+
+export function base64ToBytes(base64: string): Uint8Array {
+  const binary = atob(base64.replace(/\s+/g, ''))
+  const bytes = new Uint8Array(binary.length)
+  for (let i = 0; i < binary.length; i++) bytes[i] = binary.charCodeAt(i)
+  return bytes
 }
